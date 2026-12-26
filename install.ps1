@@ -5,6 +5,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Compatibilidade TLS com Windows antigo
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+
 # CONFIGURATION
 $Repo = "https://raw.githubusercontent.com/GlitchBruxo/jesus/main"
 $ZipUrl = "$Repo/wall.zip"
@@ -82,10 +86,15 @@ function Install-Rotator {
     New-Item -ItemType Directory `
         -Path $InstallDir -Force | Out-Null
 
-    Invoke-WebRequest `
-        -Uri $ZipUrl `
-        -OutFile $ZipPath `
-        -UseBasicParsing
+Write-Host "Conectando ao GitHub..."
+
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+Invoke-WebRequest `
+    -Uri $ZipUrl `
+    -OutFile $ZipPath `
+    -UseBasicParsing `
+    -ErrorAction Stop
 
     Write-Host "Extraindo arquivos..."
 
