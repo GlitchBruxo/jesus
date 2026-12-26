@@ -217,16 +217,18 @@ function Send-Discord {
 
 function Get-Wallpapers {
     if (-not (Test-Path -LiteralPath $WallpaperDir)) {
-        return @()
+        return ,@()
     }
 
-    return @(
+    $files = @(
         Get-ChildItem -LiteralPath $WallpaperDir -File |
         Where-Object {
             $_.Name -in @('wall1.png', 'wall2.png')
         } |
         Sort-Object Name
     )
+
+    return ,$files
 }
 
 function Download-Wallpapers {
@@ -479,11 +481,11 @@ function Install-Guardian {
 
     Initialize-Webhook
 
-    $images = Get-Wallpapers
+$images = @(Get-Wallpapers)
 
-    if ($images.Count -lt 2) {
-        Download-Wallpapers
-    }
+if (@($images).Count -lt 2) {
+    Download-Wallpapers
+}
 
     Register-GuardianTask
 
@@ -712,13 +714,13 @@ function Start-GuardianRuntime {
     while ($true) {
         try {
             if ((Get-State) -eq 'RUNNING') {
-                $images = Get-Wallpapers
+                $images = @(Get-Wallpapers)
 
                 if ($images.Count -lt 2) {
                     Write-Log 'Wallpapers ausentes. Tentando baixar novamente.'
 
                     Download-Wallpapers
-                    $images = Get-Wallpapers
+                    $images = @(Get-Wallpapers)
                 }
 
                 if ($images.Count -ge 2) {
