@@ -5,24 +5,142 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Compatibilidade TLS com Windows antigo
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# ==========================================
+# WALLPAPER ROTATOR - WINDOWS 10 1709+
+# ==========================================
 
-
-# CONFIGURATION
 $Repo = "https://raw.githubusercontent.com/GlitchBruxo/jesus/main"
 $ZipUrl = "$Repo/wall.zip"
 
 $TaskName = "WallpaperRotator"
 $InstallDir = Join-Path $env:LOCALAPPDATA "WallpaperRotator"
 $ScriptDest = Join-Path $InstallDir "WallpaperRotator.ps1"
-$ZipPath = Join-Path $env:TEMP "WallpaperRotator.zip"
-
 $Policy = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop"
 
+$LocalZip = Join-Path $PSScriptRoot "wall.zip"
+$TempZip = Join-Path $env:TEMP "WallpaperRotator.zip"
+
+# ==========================================
+# TLS 1.2 - COMPATIBILIDADE WINDOWS ANTIGO
+# ==========================================
+
+try {
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.SecurityProtocolType]::Tls12
+
+    [Net.ServicePointManager]::Expect100Continue = $false
+}
+catch {
+    Write-Warning "Nao foi possivel configurar TLS 1.2."
+}
+
+# ==========================================
+# DOWNLOAD COM FALLBACK LOCAL
+# ==========================================
+
+function Get-WallpaperZip {
+
+    Write-Host "`nTentando conectar ao GitHub..." -ForegroundColor Cyan
+
+    try {
+        Invoke-WebRequest `
+            -Uri $ZipUrl `
+            -OutFile $TempZip `
+            -UseBasicParsing `
+            -TimeoutSec 30
+
+        if (!(Test-Path $TempZip)) {
+            throw "Download nao gerou arquivo."
+        }
+
+        if ((Get-Item $TempZip).Length -lt 100) {
+            throw "Arquivo baixado muito pequeno."
+        }
+
+        Write-Host "Download concluido!" -ForegroundColor Green
+        return $TempZip
+    }
+    catch {
+        Write-Warning "Falha no HTTPS do PowerShell."
+        Write-Warning $_.Exception.Message
+    }
+
+    # FALLBACK: ZIP BAIXADO PELO NAVEGADOR
+
+    if (Test-Path $LocalZip) {
+
+        Write-Host "Usando wall.zip local..." -ForegroundColor Yellow
+
+        Copy-Item $LocalZip $TempZip -Force
+
+        return $TempZip
+    }
+
+    throw @"
+Nao foi possivel baixar o ZIP pelo PowerShell.
+
+SOLUCAO:
+1. Abra este endereco no navegador:
+$ZipUrl
+
+2. Salve o arquivo como wall.zip
+3. Coloque wall.zip na mesma pasta do install.ps1
+4. Execute novamente o instalador.
+
+O Windows 1709 pode possuir certificados ou componentes TLS desatualizados.
+"@
+}
+
+# ==========================================
+# EXTRAIR E VALIDAR IMAGENS
+# ==========================================
+
+function Install-Wallpapers {
+
+    param([string]$ZipFile)
+
+    $ExtractDir = Join-Path $env:TEMP "WallpaperRotatorExtract"
+
+    Remove-Item $ExtractDir -Recurse -Force -ErrorAction SilentlyContinue
+
+    New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
+
+    Expand-Archive `
+        -LiteralPath $ZipFile `
+        -DestinationPath $ExtractDir `
+        -Force
+
+    $Image1 = Get-ChildItem $ExtractDir -Filter "wall1.png" -File -Recurse |
+        Select-Object -First 1
+
+    $Image2 = Get-ChildItem $ExtractDir -Filter "wall2.png" -File -Recurse |
+        Select-Object -First 1
+
+    if (!$Image1 -or !$Image2) {
+        throw "ZIP invalido: wall1.png e wall2.png sao obrigatorios."
+    }
+
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+
+    Copy-Item $Image1.FullName `
+        (Join-Path $InstallDir "wall1.png") -Force
+
+    Copy-Item $Image2.FullName `
+        (Join-Path $InstallDir "wall2.png") -Force
+
+    Remove-Item $ExtractDir -Recurse -Force
+
+    Write-Host "Wallpapers instalados!" -ForegroundColor Green
+}
+
+# ==========================================
 # WALLPAPER API
+# ==========================================
+
 function Initialize-WallpaperAPI {
-    if (-not ("WallpaperAPI" -as [type])) {
+
+    if (!("WallpaperAPI" -as [type])) {
+
         Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -38,10 +156,11 @@ public class WallpaperAPI {
 }
 
 function Set-Wallpaper {
+
     param([string]$Path)
 
-    if (!(Test-Path -LiteralPath $Path)) {
-        throw "Wallpaper nao encontrado: $Path"
+    if (!(Test-Path $Path)) {
+        throw "Imagem nao encontrada: $Path"
     }
 
     Initialize-WallpaperAPI
@@ -51,70 +170,63 @@ function Set-Wallpaper {
     )
 
     if (!$Result) {
-        throw "Falha ao aplicar wallpaper."
+        throw "Erro ao alterar wallpaper."
     }
 }
 
-# LOCK CONTROL
+# ==========================================
+# LOCK / UNLOCK
+# ==========================================
+
 function Set-Lock {
+
     New-Item -Path $Policy -Force | Out-Null
 
-    New-ItemProperty -Path $Policy `
+    New-ItemProperty `
+        -Path $Policy `
         -Name "NoChangingWallPaper" `
         -Value 1 `
         -PropertyType DWord `
         -Force | Out-Null
 
-    Write-Host "Bloqueio ativado."
+    Write-Host "Bloqueio ativado!" -ForegroundColor Green
 }
 
 function Remove-Lock {
+
     if (Test-Path $Policy) {
-        Remove-ItemProperty -Path $Policy `
+
+        Remove-ItemProperty `
+            -Path $Policy `
             -Name "NoChangingWallPaper" `
             -ErrorAction SilentlyContinue
     }
 
-    Write-Host "Bloqueio desativado."
+    Write-Host "Bloqueio desativado!" -ForegroundColor Green
 }
 
-# INSTALLATION
+# ==========================================
+# INSTALACAO AUTOMATICA
+# ==========================================
+
 function Install-Rotator {
 
-    Write-Host "`nBaixando wallpapers..."
+    Write-Host "`n================================"
+    Write-Host "       INSTALANDO ROTATOR"
+    Write-Host "================================"
 
-    New-Item -ItemType Directory `
-        -Path $InstallDir -Force | Out-Null
+    $Zip = Get-WallpaperZip
 
-Write-Host "Conectando ao GitHub..."
+    Install-Wallpapers -ZipFile $Zip
 
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-Invoke-WebRequest `
-    -Uri $ZipUrl `
-    -OutFile $ZipPath `
-    -UseBasicParsing `
-    -ErrorAction Stop
-
-    Write-Host "Extraindo arquivos..."
-
-    Expand-Archive `
-        -Path $ZipPath `
-        -DestinationPath $InstallDir `
-        -Force
-
-    Remove-Item $ZipPath -Force
-
-    $W1 = Join-Path $InstallDir "wall1.png"
-    $W2 = Join-Path $InstallDir "wall2.png"
-
-    if (!(Test-Path $W1) -or !(Test-Path $W2)) {
-        throw "ZIP invalido: precisa conter wall1.png e wall2.png na raiz."
-    }
+    Remove-Item $Zip -Force -ErrorAction SilentlyContinue
 
     if ($PSCommandPath -ne $ScriptDest) {
-        Copy-Item -LiteralPath $PSCommandPath `
-            -Destination $ScriptDest -Force
+
+        Copy-Item `
+            -LiteralPath $PSCommandPath `
+            -Destination $ScriptDest `
+            -Force
     }
 
     $Identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -143,23 +255,34 @@ Invoke-WebRequest `
         -Description "Wallpaper Rotator - 15 minutes" `
         -Force | Out-Null
 
-    Write-Host "`nInstalacao concluida!"
+    Write-Host "`nInstalacao concluida!" -ForegroundColor Green
+
+    Start-ScheduledTask -TaskName $TaskName
 }
 
+# ==========================================
 # ROTATION ENGINE
+# ==========================================
+
 if ($Run) {
 
-    $W1 = Join-Path $PSScriptRoot "wall1.png"
-    $W2 = Join-Path $PSScriptRoot "wall2.png"
+    $Images = @(
+        (Join-Path $PSScriptRoot "wall1.png"),
+        (Join-Path $PSScriptRoot "wall2.png")
+    )
 
-    if (!(Test-Path $W1) -or !(Test-Path $W2)) {
-        exit 1
+    foreach ($Image in $Images) {
+        if (!(Test-Path $Image)) {
+            exit 1
+        }
     }
 
-    $Images = @($W1, $W2)
+    Initialize-WallpaperAPI
+
     $Index = 0
 
     while ($true) {
+
         try {
             Set-Wallpaper -Path $Images[$Index]
         }
@@ -173,25 +296,30 @@ if ($Run) {
     }
 }
 
-# CONTROLLER
+# ==========================================
+# CONTROLLER MENU
+# ==========================================
+
 function Show-Menu {
 
     while ($true) {
 
-        Write-Host "`n================================"
-        Write-Host "       WALLPAPER ROTATOR"
-        Write-Host "================================"
+        Write-Host "`n"
+        Write-Host "======================================"
+        Write-Host "          WALLPAPER ROTATOR"
+        Write-Host "======================================"
         Write-Host "1 - Ativar rotacao"
         Write-Host "2 - Desativar rotacao"
         Write-Host "3 - Bloquear alteracoes"
         Write-Host "4 - Liberar alteracoes"
         Write-Host "5 - Ativar tudo"
         Write-Host "6 - Desativar tudo"
-        Write-Host "7 - Atualizar wallpapers do GitHub"
+        Write-Host "7 - Atualizar wallpapers"
         Write-Host "8 - Desinstalar"
         Write-Host "0 - Sair"
+        Write-Host "======================================"
 
-        $Choice = Read-Host "`nEscolha"
+        $Choice = Read-Host "Escolha"
 
         switch ($Choice) {
 
@@ -230,30 +358,19 @@ function Show-Menu {
             }
 
             "7" {
-                Write-Host "Atualizando wallpapers..."
-                Invoke-WebRequest -Uri $ZipUrl -OutFile $ZipPath -UseBasicParsing
+                try {
+                    $Zip = Get-WallpaperZip
+                    Install-Wallpapers -ZipFile $Zip
+                    Remove-Item $Zip -Force -ErrorAction SilentlyContinue
 
-                $TempDir = Join-Path $env:TEMP "WallpaperRotatorUpdate"
-                Remove-Item $TempDir -Recurse -Force -ErrorAction SilentlyContinue
-                Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force
+                    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                    Start-ScheduledTask -TaskName $TaskName
 
-                foreach ($Name in @("wall1.png", "wall2.png")) {
-                    $Source = Join-Path $TempDir $Name
-                    if (!(Test-Path $Source)) {
-                        throw "Arquivo ausente: $Name"
-                    }
+                    Write-Host "Atualizacao concluida!"
                 }
-
-                Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-
-                Copy-Item "$TempDir\wall1.png" $InstallDir -Force
-                Copy-Item "$TempDir\wall2.png" $InstallDir -Force
-
-                Remove-Item $ZipPath -Force
-                Remove-Item $TempDir -Recurse -Force
-
-                Start-ScheduledTask -TaskName $TaskName
-                Write-Host "Wallpapers atualizados."
+                catch {
+                    Write-Host "Erro: $_" -ForegroundColor Red
+                }
             }
 
             "8" {
@@ -269,7 +386,7 @@ function Show-Menu {
 
                 Remove-Item $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
 
-                Write-Host "Desinstalacao concluida."
+                Write-Host "Desinstalacao concluida!"
                 return
             }
 
@@ -284,8 +401,16 @@ function Show-Menu {
     }
 }
 
+# ==========================================
 # MAIN
-if (!(Test-Path $ScriptDest)) {
+# ==========================================
+
+$TaskExists = Get-ScheduledTask `
+    -TaskName $TaskName `
+    -ErrorAction SilentlyContinue
+
+if (!(Test-Path $ScriptDest) -or !$TaskExists) {
+
     Install-Rotator
 }
 
