@@ -1,408 +1,448 @@
 
+#requires -Version 5.1
+
+[CmdletBinding()]
 param(
-    [switch]$Run,
-    [switch]$Install
+    [switch]$Install,
+    [switch]$Run
 )
 
-$ErrorActionPreference = "Stop"
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
 
-# ============================================
-# JESUS WALLPAPER GUARDIAN
-# Windows PowerShell 5.1 / Windows 10
-# ============================================
+# ============================================================
+# CONFIGURAÇÕES
+# ============================================================
+
+$RepoBase = 'https://raw.githubusercontent.com/GlitchBruxo/jesus/main'
+
+$TaskName = 'JesusWallpaperGuardian'
+
+$InstallDir = Join-Path $env:LOCALAPPDATA 'JesusWallpaperGuardian'
+$WallpaperDir = Join-Path $InstallDir 'wallpapers'
+
+$InstalledScript = Join-Path $InstallDir 'install.ps1'
+$WebhookFile = Join-Path $InstallDir 'web.cfg'
+$StateFile = Join-Path $InstallDir 'state.cfg'
+$LogFile = Join-Path $InstallDir 'guardian.log'
+$ZipFile = Join-Path $InstallDir 'wall.zip'
+
+$PasswordUrl = "$RepoBase/pass.cfg"
+$WallpaperZipUrl = "$RepoBase/wall.zip"
+
+$RotationSeconds = 300
+$MonitorSeconds = 5
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repo = "https://raw.githubusercontent.com/GlitchBruxo/jesus/main"
-$ZipUrl = "$Repo/wall.zip"
+# ============================================================
+# DIRETÓRIOS E LOG
+# ============================================================
 
-$TaskName = "JesusWallpaperGuardian"
-$InstallDir = Join-Path $env:LOCALAPPDATA "JesusWallpaperGuardian"
-
-$ScriptPath = Join-Path $InstallDir "install.ps1"
-$Image1 = Join-Path $InstallDir "wall1.png"
-$Image2 = Join-Path $InstallDir "wall2.png"
-
-$PassFile = Join-Path $InstallDir "pass.cfg"
-$WebFile = Join-Path $InstallDir "web.cfg"
-$StateFile = Join-Path $InstallDir "enabled.cfg"
-$LogFile = Join-Path $InstallDir "guardian.log"
-
-$Policy = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop"
-
-# ============================================
-# LOG
-# ============================================
+function Ensure-Directories {
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $WallpaperDir -Force | Out-Null
+}
 
 function Write-Log {
     param([string]$Message)
 
-    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Message"
-
-    Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
-}
-
-# ============================================
-# PASSWORD - BASE64
-# ============================================
-
-function Setup-Password {
-
-    if (Test-Path $PassFile) {
-        return
-    }
-
-    Write-Host ""
-    Write-Host "=== CONFIGURAR SENHA ===" -ForegroundColor Cyan
-
-    $s1 = Read-Host "Crie sua senha (minimo 10 caracteres)" -AsSecureString
-    $s2 = Read-Host "Confirme sua senha" -AsSecureString
-
-    $b1 = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s1)
-    $b2 = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s2)
-
     try {
-        $p1 = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b1)
-        $p2 = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b2)
+        Ensure-Directories
+
+        $line = '[{0}] {1}' -f (
+            Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        ), $Message
+
+        Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
     }
-    finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b1)
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b2)
+    catch {
+        Write-Warning 'Não foi possível gravar o log.'
     }
-
-    if ($p1.Length -lt 10 -or $p1 -cne $p2) {
-        throw "Senhas diferentes ou com menos de 10 caracteres."
-    }
-
-    $encoded = [Convert]::ToBase64String(
-        [Text.Encoding]::UTF8.GetBytes($p1)
-    )
-
-    @(
-        "encoding=base64"
-        "password=$encoded"
-    ) | Set-Content -LiteralPath $PassFile -Encoding ASCII
-
-    $p1 = $null
-    $p2 = $null
-
-    Write-Host "Senha criada com sucesso!" -ForegroundColor Green
 }
 
-function Check-Password {
+# ============================================================
+# SENHA REMOTA DO GITHUB
+# ============================================================
 
-    if (!(Test-Path $PassFile)) {
-        throw "Arquivo de senha nao encontrado."
-    }
+function Get-RemotePassword {
+    try {
+        $response = Invoke-WebRequest `
+            -Uri $PasswordUrl `
+            -UseBasicParsing `
+            -TimeoutSec 15
 
-    $cfg = @{}
+        $encoded = $response.Content.Trim()
 
-    Get-Content -LiteralPath $PassFile | ForEach-Object {
-        if ($_ -match "^([^=]+)=(.*)$") {
-            $cfg[$matches[1]] = $matches[2]
+        if ([string]::IsNullOrWhiteSpace($encoded)) {
+            throw 'pass.cfg está vazio.'
         }
+
+        # Valida o Base64 e o conteúdo UTF-8.
+        $bytes = [Convert]::FromBase64String($encoded)
+        $password = [Text.Encoding]::UTF8.GetString($bytes)
+
+        if ([string]::IsNullOrWhiteSpace($password)) {
+            throw 'A senha remota está vazia.'
+        }
+
+        return $password
     }
-
-    if (!$cfg.ContainsKey("password")) {
-        throw "Arquivo pass.cfg invalido."
+    catch {
+        throw 'Não foi possível obter ou interpretar pass.cfg no GitHub.'
     }
+}
 
-    $secure = Read-Host "Digite sua senha" -AsSecureString
+function Read-PasswordText {
+    param([Security.SecureString]$Secure)
 
-    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
 
     try {
-        $inputPassword = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
     }
     finally {
         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
     }
+}
 
+function Test-Password {
     try {
-        $storedPassword = [Text.Encoding]::UTF8.GetString(
-            [Convert]::FromBase64String($cfg["password"])
+        $stored = Get-RemotePassword
+
+        $secure = Read-Host 'Digite sua senha' -AsSecureString
+        $entered = Read-PasswordText $secure
+
+        $candidate = [Convert]::ToBase64String(
+            [Text.Encoding]::UTF8.GetBytes($entered)
         )
+
+        $entered = $null
+
+        if ($candidate -ceq (ConvertTo-Base64 $stored)) {
+            return $true
+        }
+
+        Write-Host 'Senha incorreta.' -ForegroundColor Red
+        return $false
     }
     catch {
-        throw "Senha armazenada invalida."
-    }
-
-    return ($inputPassword -ceq $storedPassword)
-}
-
-function Require-Password {
-
-    if (!(Check-Password)) {
-        throw "Senha incorreta."
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        return $false
     }
 }
 
-# ============================================
-# DISCORD WEBHOOK
-# ============================================
+function ConvertTo-Base64 {
+    param([string]$Text)
 
-function Setup-Webhook {
+    return [Convert]::ToBase64String(
+        [Text.Encoding]::UTF8.GetBytes($Text)
+    )
+}
 
-    if (Test-Path $WebFile) {
+# ============================================================
+# WEBHOOK DISCORD
+# ============================================================
+
+function Initialize-Webhook {
+    if (Test-Path -LiteralPath $WebhookFile) {
         return
     }
 
-    Write-Host ""
-    Write-Host "=== DISCORD WEBHOOK ===" -ForegroundColor Cyan
+    Write-Host ''
+    Write-Host 'Configuração do Discord (opcional)' -ForegroundColor Cyan
 
-    $hook = Read-Host "Cole a URL do Discord Webhook"
+    $url = Read-Host 'Webhook do Discord (ENTER para ignorar)'
 
-    if ($hook -and $hook -notmatch '^https://discord(app)?\.com/api/webhooks/') {
-        throw "URL de Discord Webhook invalida."
+    if ([string]::IsNullOrWhiteSpace($url)) {
+        [IO.File]::WriteAllText(
+            $WebhookFile,
+            '',
+            [Text.Encoding]::UTF8
+        )
+        return
     }
 
-    Set-Content -LiteralPath $WebFile -Value $hook -Encoding ASCII
+    if ($url -notmatch '^https://(discord\.com|discordapp\.com)/api/webhooks/\d+/[A-Za-z0-9_\-\.]+/?$') {
+        Write-Host 'Webhook inválido.' -ForegroundColor Yellow
 
-    Write-Host "Webhook configurado." -ForegroundColor Green
+        [IO.File]::WriteAllText(
+            $WebhookFile,
+            '',
+            [Text.Encoding]::UTF8
+        )
+        return
+    }
+
+    [IO.File]::WriteAllText(
+        $WebhookFile,
+        $url.Trim(),
+        [Text.Encoding]::UTF8
+    )
 }
 
 function Send-Discord {
-
-    param(
-        [string]$Status,
-        [string]$Detail
-    )
-
-    if (!(Test-Path $WebFile)) {
-        return
-    }
-
-    $hook = (Get-Content -LiteralPath $WebFile -Raw).Trim()
-
-    if ([string]::IsNullOrWhiteSpace($hook)) {
-        return
-    }
-
-    $body = @{
-        username = "Jesus Wallpaper Guardian"
-        content = "**$Status** | PC: $env:COMPUTERNAME | Usuario: $env:USERNAME | $Detail | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
-    } | ConvertTo-Json -Depth 4
+    param([string]$Message)
 
     try {
+        if (-not (Test-Path -LiteralPath $WebhookFile)) {
+            return
+        }
+
+        $url = (Get-Content -LiteralPath $WebhookFile -Raw).Trim()
+
+        if ([string]::IsNullOrWhiteSpace($url)) {
+            return
+        }
+
+        $payload = @{
+            content = $Message
+        } | ConvertTo-Json -Compress
+
         Invoke-RestMethod `
-            -Uri $hook `
+            -Uri $url `
             -Method Post `
-            -ContentType "application/json" `
-            -Body $body `
-            -TimeoutSec 15 | Out-Null
+            -ContentType 'application/json' `
+            -Body ([Text.Encoding]::UTF8.GetBytes($payload)) `
+            -TimeoutSec 10 | Out-Null
     }
     catch {
-        Write-Log "Discord error: $($_.Exception.Message)"
+        Write-Log 'Falha ao enviar mensagem ao Discord.'
     }
 }
 
-# ============================================
-# WALLPAPER API
-# ============================================
+# ============================================================
+# WALLPAPERS
+# ============================================================
 
-function Initialize-WallpaperAPI {
+function Get-Wallpapers {
+    if (-not (Test-Path -LiteralPath $WallpaperDir)) {
+        return @()
+    }
 
-    if (!("JWGWallpaperAPI" -as [type])) {
-
-        Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-
-public class JWGWallpaperAPI {
-
-    [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
-    public static extern bool SystemParametersInfo(
-        int action,
-        int param,
-        string path,
-        int flags
-    );
+    return @(
+        Get-ChildItem -LiteralPath $WallpaperDir -File |
+        Where-Object {
+            $_.Name -in @('wall1.png', 'wall2.png')
+        } |
+        Sort-Object Name
+    )
 }
-'@
+
+function Download-Wallpapers {
+    Ensure-Directories
+
+    Write-Host 'Baixando wallpapers do GitHub...' -ForegroundColor Cyan
+
+    Invoke-WebRequest `
+        -Uri $WallpaperZipUrl `
+        -OutFile $ZipFile `
+        -UseBasicParsing `
+        -TimeoutSec 30
+
+    $tempDir = Join-Path $InstallDir (
+        'extract_' + [Guid]::NewGuid().ToString('N')
+    )
+
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+
+    try {
+        Expand-Archive `
+            -LiteralPath $ZipFile `
+            -DestinationPath $tempDir `
+            -Force
+
+        $found = @(
+            Get-ChildItem -LiteralPath $tempDir -Recurse -File
+        )
+
+        foreach ($required in @('wall1.png', 'wall2.png')) {
+            $match = $found |
+                Where-Object { $_.Name -eq $required } |
+                Select-Object -First 1
+
+            if (-not $match) {
+                throw "Arquivo $required não encontrado em wall.zip."
+            }
+
+            Copy-Item `
+                -LiteralPath $match.FullName `
+                -Destination (Join-Path $WallpaperDir $required) `
+                -Force
+        }
+
+        Write-Log 'Wallpapers baixados ou atualizados.'
+    }
+    finally {
+        Remove-Item `
+            -LiteralPath $tempDir `
+            -Recurse `
+            -Force `
+            -ErrorAction SilentlyContinue
+    }
+}
+
+# ============================================================
+# APLICAÇÃO DO WALLPAPER
+# ============================================================
+
+function Get-CurrentWallpaper {
+    try {
+        return (
+            Get-ItemProperty `
+                -Path 'HKCU:\Control Panel\Desktop' `
+                -Name Wallpaper
+        ).Wallpaper
+    }
+    catch {
+        return ''
     }
 }
 
 function Set-Wallpaper {
-
     param([string]$Path)
 
-    if (!(Test-Path -LiteralPath $Path)) {
-        throw "Wallpaper nao encontrado: $Path"
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Imagem não encontrada: $Path"
     }
 
-    Initialize-WallpaperAPI
+    if (-not ('WallpaperNative' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
 
-    $result = [JWGWallpaperAPI]::SystemParametersInfo(
-        20, 0, $Path, 3
+public static class WallpaperNative {
+    [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)]
+    public static extern int SystemParametersInfo(
+        int uAction,
+        int uParam,
+        string lpvParam,
+        int fuWinIni
+    );
+}
+'@
+    }
+
+    $result = [WallpaperNative]::SystemParametersInfo(
+        20,
+        0,
+        $Path,
+        3
     )
 
-    if (!$result) {
-        throw "Erro ao aplicar wallpaper."
+    if ($result -eq 0) {
+        throw 'O Windows não conseguiu aplicar o wallpaper.'
     }
 }
 
-function Get-CurrentWallpaper {
+# ============================================================
+# ESTADO
+# ============================================================
 
-    try {
-        return [Environment]::ExpandEnvironmentVariables(
-            (Get-ItemProperty "HKCU:\Control Panel\Desktop" -Name Wallpaper).Wallpaper
-        )
-    }
-    catch {
-        return ""
-    }
-}
-
-# ============================================
-# LOCK / UNLOCK
-# ============================================
-
-function Lock-Wallpaper {
-
-    New-Item -Path $Policy -Force | Out-Null
-
-    New-ItemProperty `
-        -Path $Policy `
-        -Name "NoChangingWallPaper" `
-        -Value 1 `
-        -PropertyType DWord `
-        -Force | Out-Null
-
-    Write-Log "Wallpaper lock enabled"
-
-    Write-Host "Bloqueio ativado." -ForegroundColor Green
-}
-
-function Unlock-Wallpaper {
-
-    if (Test-Path $Policy) {
-
-        Remove-ItemProperty `
-            -Path $Policy `
-            -Name "NoChangingWallPaper" `
-            -ErrorAction SilentlyContinue
+function Get-State {
+    if (-not (Test-Path -LiteralPath $StateFile)) {
+        return 'RUNNING'
     }
 
-    Write-Log "Wallpaper lock disabled"
+    $value = (
+        Get-Content -LiteralPath $StateFile -Raw
+    ).Trim().ToUpperInvariant()
 
-    Write-Host "Bloqueio desativado." -ForegroundColor Yellow
+    if ($value -in @('RUNNING', 'PAUSED')) {
+        return $value
+    }
+
+    return 'RUNNING'
 }
 
-# ============================================
-# DOWNLOAD WALLPAPERS
-# ============================================
+function Set-State {
+    param(
+        [ValidateSet('RUNNING', 'PAUSED')]
+        [string]$Value
+    )
 
-function Download-Wallpapers {
+    [IO.File]::WriteAllText(
+        $StateFile,
+        $Value,
+        [Text.Encoding]::ASCII
+    )
 
-    $zip = Join-Path $env:TEMP "jwg-wall.zip"
-    $localZip = Join-Path $PSScriptRoot "wall.zip"
+    Write-Log "Estado alterado: $Value"
+}
 
-    $downloaded = $false
+# ============================================================
+# BLOQUEIO DE ALTERAÇÃO DO WALLPAPER
+# ============================================================
 
-    Write-Host "Conectando ao GitHub..." -ForegroundColor Cyan
+function Set-WallpaperLock {
+    param([bool]$Locked)
 
-    try {
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop'
 
-        Invoke-WebRequest `
-            -Uri $ZipUrl `
-            -OutFile $zip `
-            -UseBasicParsing `
-            -TimeoutSec 30
-
-        if ((Get-Item $zip).Length -gt 100) {
-            $downloaded = $true
+    if ($Locked) {
+        if (-not (Test-Path $key)) {
+            New-Item -Path $key -Force | Out-Null
         }
+
+        New-ItemProperty `
+            -Path $key `
+            -Name 'NoChangingWallPaper' `
+            -PropertyType DWord `
+            -Value 1 `
+            -Force | Out-Null
+
+        Write-Log 'Bloqueio de alteração ativado.'
     }
-    catch {
+    else {
+        if (Test-Path $key) {
+            Remove-ItemProperty `
+                -Path $key `
+                -Name 'NoChangingWallPaper' `
+                -ErrorAction SilentlyContinue
+        }
 
-        Write-Log "GitHub download error: $($_.Exception.Message)"
+        Write-Log 'Bloqueio de alteração desativado.'
     }
-
-    if (!$downloaded -and (Test-Path $localZip)) {
-
-        Copy-Item $localZip $zip -Force
-        $downloaded = $true
-    }
-
-    if (!$downloaded) {
-
-        throw "Download falhou. Coloque wall.zip ao lado do install.ps1."
-    }
-
-    $extract = Join-Path $env:TEMP "jwg-extract"
-
-    Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue
-
-    Expand-Archive `
-        -LiteralPath $zip `
-        -DestinationPath $extract `
-        -Force
-
-    $one = Get-ChildItem $extract -Filter "wall1.png" -File -Recurse |
-        Select-Object -First 1
-
-    $two = Get-ChildItem $extract -Filter "wall2.png" -File -Recurse |
-        Select-Object -First 1
-
-    if (!$one -or !$two) {
-        throw "wall.zip precisa conter wall1.png e wall2.png."
-    }
-
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-
-    Copy-Item $one.FullName $Image1 -Force
-    Copy-Item $two.FullName $Image2 -Force
-
-    Remove-Item $extract -Recurse -Force
-    Remove-Item $zip -Force -ErrorAction SilentlyContinue
-
-    Write-Log "Wallpapers downloaded"
 }
 
-# ============================================
-# INSTALL
-# ============================================
+# ============================================================
+# AGENDADOR DE TAREFAS
+# ============================================================
 
-function Install-Guardian {
-
-    Write-Host ""
-    Write-Host "=== JESUS WALLPAPER GUARDIAN ===" -ForegroundColor Cyan
-
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-
-    Download-Wallpapers
-
-    if ($PSCommandPath -ne $ScriptPath) {
-
-        Copy-Item `
-            -LiteralPath $PSCommandPath `
-            -Destination $ScriptPath `
-            -Force
+function Get-TaskStatus {
+    try {
+        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        return [string]$task.State
     }
+    catch {
+        return 'Não instalada'
+    }
+}
 
-    Setup-Password
-    Setup-Webhook
+function Register-GuardianTask {
+    $psExe = Join-Path $PSHOME 'powershell.exe'
+    $userId = "$env:USERDOMAIN\$env:USERNAME"
 
-    Set-Content -LiteralPath $StateFile -Value "enabled" -Encoding ASCII
-
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Run' -f $InstalledScript
 
     $action = New-ScheduledTaskAction `
-        -Execute "powershell.exe" `
-        -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`" -Run"
+        -Execute $psExe `
+        -Argument $arguments
 
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $trigger = New-ScheduledTaskTrigger `
+        -AtLogOn `
+        -User $userId
 
     $principal = New-ScheduledTaskPrincipal `
-        -UserId $user `
+        -UserId $userId `
         -LogonType Interactive `
         -RunLevel Limited
 
     $settings = New-ScheduledTaskSettingsSet `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) `
-        -MultipleInstances IgnoreNew `
-        -RestartCount 5 `
-        -RestartInterval (New-TimeSpan -Minutes 1)
+        -StartWhenAvailable `
+        -RestartCount 3 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -ExecutionTimeLimit ([TimeSpan]::Zero)
 
     Register-ScheduledTask `
         -TaskName $TaskName `
@@ -410,275 +450,355 @@ function Install-Guardian {
         -Trigger $trigger `
         -Principal $principal `
         -Settings $settings `
-        -Description "Jesus Wallpaper Guardian" `
+        -Description 'Alterna wallpapers configurados pelo usuário.' `
         -Force | Out-Null
+}
 
-    Lock-Wallpaper
+# ============================================================
+# INSTALAÇÃO
+# ============================================================
+
+function Install-Guardian {
+    Ensure-Directories
+
+    $source = $PSCommandPath
+
+    if ([string]::IsNullOrWhiteSpace($source) -or
+        -not (Test-Path -LiteralPath $source)) {
+        throw 'Não foi possível localizar o script original.'
+    }
+
+    if ([IO.Path]::GetFullPath($source) -ne
+        [IO.Path]::GetFullPath($InstalledScript)) {
+
+        Copy-Item `
+            -LiteralPath $source `
+            -Destination $InstalledScript `
+            -Force
+    }
+
+    Initialize-Webhook
+
+    $images = Get-Wallpapers
+
+    if ($images.Count -lt 2) {
+        Download-Wallpapers
+    }
+
+    Register-GuardianTask
 
     Start-ScheduledTask -TaskName $TaskName
 
-    Write-Host ""
-    Write-Host "INSTALACAO CONCLUIDA!" -ForegroundColor Green
+    Write-Log 'Instalação concluída.'
+
+    Send-Discord '🟢 Jesus Wallpaper Guardian instalado e iniciado.'
+
+    Write-Host ''
+    Write-Host 'Instalação concluída!' -ForegroundColor Green
+    Write-Host "Local: $InstallDir"
 }
 
-# ============================================
-# ROTATION ENGINE
-# ============================================
+# ============================================================
+# STATUS
+# ============================================================
 
-if ($Run) {
+function Show-Status {
+    $images = Get-Wallpapers
 
-    if ((Get-Content $StateFile -ErrorAction SilentlyContinue | Select-Object -First 1) -ne "enabled") {
-        exit
+    Write-Host ''
+    Write-Host '========== STATUS ==========' -ForegroundColor Cyan
+
+    Write-Host "Tarefa:       $(Get-TaskStatus)"
+    Write-Host "Execução:     $(Get-State)"
+    Write-Host "Imagens:      $($images.Count)"
+    Write-Host "Wallpaper:    $(Get-CurrentWallpaper)"
+    Write-Host "Log:          $LogFile"
+
+    Write-Host '============================'
+}
+
+# ============================================================
+# ALTERAR WEBHOOK
+# ============================================================
+
+function Change-Webhook {
+    $url = Read-Host 'Nova URL do webhook (ENTER remove)'
+
+    if ([string]::IsNullOrWhiteSpace($url)) {
+        [IO.File]::WriteAllText(
+            $WebhookFile,
+            '',
+            [Text.Encoding]::UTF8
+        )
+
+        Write-Host 'Webhook desativado.' -ForegroundColor Yellow
+        return
     }
 
-    if (!(Test-Path $Image1) -or !(Test-Path $Image2)) {
-        exit 2
+    if ($url -notmatch '^https://(discord\.com|discordapp\.com)/api/webhooks/\d+/[A-Za-z0-9_\-\.]+/?$') {
+        Write-Host 'Webhook inválido.' -ForegroundColor Red
+        return
     }
 
-    $images = @($Image1, $Image2)
+    [IO.File]::WriteAllText(
+        $WebhookFile,
+        $url.Trim(),
+        [Text.Encoding]::UTF8
+    )
 
-    $index = 0
-    $expected = ""
-    $lastRotation = [DateTime]::MinValue
-    $lastHeartbeat = [DateTime]::MinValue
-    $started = Get-Date
+    Write-Host 'Webhook atualizado.' -ForegroundColor Green
+}
 
-    Initialize-WallpaperAPI
+# ============================================================
+# ATUALIZAÇÃO
+# ============================================================
 
-    Write-Log "Guardian runtime started"
+function Update-Guardian {
+    Download-Wallpapers
 
-    Send-Discord "ACTIVE" "Guardian iniciado"
+    Write-Host 'Wallpapers atualizados!' -ForegroundColor Green
+
+    Send-Discord '🔄 Wallpapers atualizados.'
+}
+
+# ============================================================
+# DESINSTALAÇÃO
+# ============================================================
+
+function Uninstall-Guardian {
+    Write-Host ''
+    Write-Host 'Você está prestes a desinstalar o programa.' -ForegroundColor Yellow
+
+    $confirmation = Read-Host 'Digite DESINSTALAR para confirmar'
+
+    if ($confirmation -cne 'DESINSTALAR') {
+        Write-Host 'Operação cancelada.'
+        return $false
+    }
+
+    try {
+        Stop-ScheduledTask `
+            -TaskName $TaskName `
+            -ErrorAction SilentlyContinue
+    }
+    catch {}
+
+    try {
+        Unregister-ScheduledTask `
+            -TaskName $TaskName `
+            -Confirm:$false `
+            -ErrorAction SilentlyContinue
+    }
+    catch {}
+
+    Set-WallpaperLock -Locked:$false
+
+    Send-Discord '🔴 Jesus Wallpaper Guardian desinstalado.'
+
+    Start-Sleep -Milliseconds 500
+
+    Remove-Item `
+        -LiteralPath $InstallDir `
+        -Recurse `
+        -Force `
+        -ErrorAction SilentlyContinue
+
+    Write-Host 'Desinstalação concluída.' -ForegroundColor Green
+
+    return $true
+}
+
+# ============================================================
+# MENU ADMINISTRATIVO
+# ============================================================
+
+function Show-Menu {
+    while ($true) {
+        Write-Host ''
+        Write-Host '====================================' -ForegroundColor Cyan
+        Write-Host '       JESUS WALLPAPER GUARDIAN'
+        Write-Host '====================================' -ForegroundColor Cyan
+
+        Write-Host '1. Ver status'
+        Write-Host '2. Pausar monitoramento'
+        Write-Host '3. Retomar monitoramento'
+        Write-Host '4. Bloquear alteração do wallpaper'
+        Write-Host '5. Desbloquear alteração do wallpaper'
+        Write-Host '6. Alterar webhook Discord'
+        Write-Host '7. Atualizar wallpapers'
+        Write-Host '8. Desinstalar'
+        Write-Host '0. Sair'
+
+        $choice = Read-Host 'Escolha'
+
+        if ($choice -eq '0') {
+            return
+        }
+
+        if ($choice -notin @('1','2','3','4','5','6','7','8')) {
+            Write-Host 'Opção inválida.' -ForegroundColor Yellow
+            continue
+        }
+
+        if (-not (Test-Password)) {
+            continue
+        }
+
+        switch ($choice) {
+            '1' {
+                Show-Status
+            }
+
+            '2' {
+                Set-State -Value 'PAUSED'
+                Write-Host 'Monitoramento pausado.' -ForegroundColor Yellow
+            }
+
+            '3' {
+                Set-State -Value 'RUNNING'
+                Write-Host 'Monitoramento retomado.' -ForegroundColor Green
+            }
+
+            '4' {
+                Set-WallpaperLock -Locked $true
+                Write-Host 'Bloqueio ativado.' -ForegroundColor Green
+            }
+
+            '5' {
+                Set-WallpaperLock -Locked $false
+                Write-Host 'Bloqueio desativado.' -ForegroundColor Green
+            }
+
+            '6' {
+                Change-Webhook
+            }
+
+            '7' {
+                try {
+                    Update-Guardian
+                }
+                catch {
+                    Write-Host $_.Exception.Message -ForegroundColor Red
+                    Write-Log 'Erro ao atualizar wallpapers.'
+                }
+            }
+
+            '8' {
+                $removed = Uninstall-Guardian
+
+                if ($removed) {
+                    return
+                }
+            }
+        }
+    }
+}
+
+# ============================================================
+# PROCESSO DE MONITORAMENTO
+# ============================================================
+
+function Start-GuardianRuntime {
+    Ensure-Directories
+
+    Write-Log 'Monitoramento iniciado.'
+
+    Send-Discord '🟢 Jesus Wallpaper Guardian iniciou no Windows.'
+
+    $lastRotation = Get-Date
+    $currentIndex = -1
+    $lastApplied = ''
 
     while ($true) {
-
         try {
+            if ((Get-State) -eq 'RUNNING') {
+                $images = Get-Wallpapers
 
-            $state = Get-Content $StateFile -ErrorAction SilentlyContinue |
-                Select-Object -First 1
+                if ($images.Count -lt 2) {
+                    Write-Log 'Wallpapers ausentes. Tentando baixar novamente.'
 
-            if ($state -ne "enabled") {
+                    Download-Wallpapers
+                    $images = Get-Wallpapers
+                }
 
-                Write-Log "Rotation paused"
-                exit
-            }
+                if ($images.Count -ge 2) {
+                    $current = Get-CurrentWallpaper
 
-            $now = Get-Date
-            $current = Get-CurrentWallpaper
+                    $rotationDue = (
+                        (Get-Date) - $lastRotation
+                    ).TotalSeconds -ge $RotationSeconds
 
-            # Alterna a cada 5 minutos
+                    $changedExternally = (
+                        -not [string]::IsNullOrWhiteSpace($lastApplied) -and
+                        -not [string]::IsNullOrWhiteSpace($current) -and
+                        $current -ne $lastApplied
+                    )
 
-            if (($now - $lastRotation).TotalSeconds -ge 300 -or !$expected) {
+                    if ($rotationDue) {
+                        $currentIndex = ($currentIndex + 1) % $images.Count
 
-                Set-Wallpaper $images[$index]
+                        $target = $images[$currentIndex].FullName
 
-                $expected = $images[$index]
+                        Set-Wallpaper -Path $target
 
-                $index = 1 - $index
+                        $lastApplied = $target
+                        $lastRotation = Get-Date
 
-                $lastRotation = $now
+                        Write-Log "Wallpaper aplicado: $($images[$currentIndex].Name)"
+                    }
+                    elseif ($changedExternally -and
+                        (Test-Path -LiteralPath $lastApplied)) {
 
-                Write-Log "Wallpaper changed: $expected"
-            }
+                        Set-Wallpaper -Path $lastApplied
 
-            # Detecta alteracoes externas
-
-            elseif ($current -and $expected -and $current -ine $expected) {
-
-                Set-Wallpaper $expected
-
-                Write-Log "External change detected and restored"
-            }
-
-            # Heartbeat a cada 5 minutos
-
-            if (($now - $lastHeartbeat).TotalSeconds -ge 300) {
-
-                $uptime = [int]($now - $started).TotalMinutes
-
-                Send-Discord "ACTIVE" "Uptime: $uptime minutos | Wallpaper: $(Split-Path $expected -Leaf)"
-
-                $lastHeartbeat = $now
+                        Write-Log 'Alteração externa detectada; wallpaper restaurado.'
+                    }
+                }
             }
         }
         catch {
+            Write-Log "Erro no monitoramento: $($_.Exception.Message)"
 
-            Write-Log "Runtime error: $($_.Exception.Message)"
-
-            Send-Discord "ERROR" $_.Exception.Message
+            Send-Discord '⚠️ Erro no monitoramento. Consulte guardian.log.'
         }
 
-        Start-Sleep -Seconds 5
+        Start-Sleep -Seconds $MonitorSeconds
     }
 }
 
-# ============================================
-# INSTALL MODE
-# ============================================
+# ============================================================
+# EXECUÇÃO PRINCIPAL
+# ============================================================
 
-if ($Install) {
+try {
+    Ensure-Directories
 
-    Install-Guardian
-}
-
-# ============================================
-# ADMIN MENU
-# ============================================
-
-if (!(Test-Path $ScriptPath)) {
-
-    Install-Guardian
-}
-
-while ($true) {
-
-    Write-Host ""
-    Write-Host "======================================"
-    Write-Host "       JESUS WALLPAPER GUARDIAN"
-    Write-Host "======================================"
-    Write-Host "1 - Status"
-    Write-Host "2 - Pausar rotacao"
-    Write-Host "3 - Retomar rotacao"
-    Write-Host "4 - Bloquear alteracoes"
-    Write-Host "5 - Liberar alteracoes"
-    Write-Host "6 - Alterar Discord Webhook"
-    Write-Host "7 - Atualizar wallpapers"
-    Write-Host "8 - Desinstalar"
-    Write-Host "0 - Sair"
-    Write-Host "======================================"
-
-    $choice = Read-Host "Escolha"
-
-    try {
-
-        switch ($choice) {
-
-            "1" {
-
-                $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-
-                $state = Get-Content $StateFile -Raw -ErrorAction SilentlyContinue
-
-                Write-Host "Tarefa: $($task.State)"
-                Write-Host "Estado desejado: $state"
-                Write-Host "Instalacao: $InstallDir"
-                Write-Host "Wallpaper: $(Get-CurrentWallpaper)"
-            }
-
-            "2" {
-
-                Require-Password
-
-                Set-Content $StateFile "disabled" -Encoding ASCII
-
-                Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-
-                Write-Host "Rotacao pausada."
-            }
-
-            "3" {
-
-                Require-Password
-
-                Set-Content $StateFile "enabled" -Encoding ASCII
-
-                Enable-ScheduledTask -TaskName $TaskName
-
-                Start-ScheduledTask -TaskName $TaskName
-
-                Write-Host "Rotacao retomada."
-            }
-
-            "4" {
-
-                Require-Password
-
-                Lock-Wallpaper
-            }
-
-            "5" {
-
-                Require-Password
-
-                Unlock-Wallpaper
-            }
-
-            "6" {
-
-                Require-Password
-
-                $hook = Read-Host "Nova URL Discord (ENTER remove)"
-
-                if ($hook -and $hook -notmatch '^https://discord(app)?\.com/api/webhooks/') {
-
-                    Write-Host "URL invalida."
-
-                    break
-                }
-
-                Set-Content -LiteralPath $WebFile -Value $hook -Encoding ASCII
-
-                Write-Host "Webhook atualizado."
-            }
-
-            "7" {
-
-                Require-Password
-
-                Download-Wallpapers
-
-                Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-
-                Start-ScheduledTask -TaskName $TaskName
-
-                Send-Discord "UPDATED" "Wallpapers atualizados"
-
-                Write-Host "Atualizacao concluida."
-            }
-
-            "8" {
-
-                Require-Password
-
-                $confirm = Read-Host "Digite DESINSTALAR para confirmar"
-
-                if ($confirm -ne "DESINSTALAR") {
-                    Write-Host "Cancelado."
-                    break
-                }
-
-                Set-Content $StateFile "disabled" -Encoding ASCII
-
-                Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-
-                Unregister-ScheduledTask `
-                    -TaskName $TaskName `
-                    -Confirm:$false `
-                    -ErrorAction SilentlyContinue
-
-                Unlock-Wallpaper
-
-                Send-Discord "UNINSTALLED" "Desinstalacao solicitada pelo usuario"
-
-                Remove-Item $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
-
-                Write-Host "Desinstalacao concluida."
-
-                break
-            }
-
-            "0" {
-
-                break
-            }
-
-            default {
-
-                Write-Host "Opcao invalida."
-            }
-        }
+    if ($Run) {
+        Start-GuardianRuntime
+        exit
     }
-    catch {
 
-        Write-Host "ERRO: $($_.Exception.Message)" -ForegroundColor Red
+    if ($Install) {
+        Install-Guardian
+        Show-Menu
+        exit
     }
+
+    if (-not (Test-Path -LiteralPath $InstalledScript)) {
+        Install-Guardian
+    }
+    else {
+        Initialize-Webhook
+    }
+
+    Show-Menu
+}
+catch {
+    Write-Log "Erro fatal: $($_.Exception.Message)"
+
+    Write-Host "Erro: $($_.Exception.Message)" -ForegroundColor Red
+
+    Send-Discord '❌ Jesus Wallpaper Guardian encontrou um erro fatal.'
+
+    Read-Host 'Pressione ENTER para sair'
 }
